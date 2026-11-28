@@ -36,12 +36,17 @@
   <label><input id="autoCal" type="checkbox" checked> 進入 VR 後 3 秒，以當下視線為正前方</label>
   <label><input id="comfort" type="checkbox" checked> 舒適模式（轉向較慢、曲速較低）</label>
   <label><input id="autopilot" type="checkbox"> 自動導航（緩慢漫遊；容易暈的人先別開）</label>
+  <label>座艙顯示 <select id="view" style="font:inherit;background:#10263a;color:#e6f2ff;border:1px solid #2a4a66;border-radius:6px;padding:2px 4px">
+    <option value="0">純星空（隱藏整個座艙）</option>
+    <option value="1" selected>只留艙框（隱藏儀表與雷達）</option>
+    <option value="2">完整座艙（含速度儀表、雷達）</option>
+  </select></label>
   <label><input id="music" type="checkbox" checked> 背景音樂（程式即時合成，每次都不一樣）</label>
   <label><input id="sound" type="checkbox" checked> 引擎音效</label>
   <div class="row"><button id="enterVR" class="primary" disabled>檢查 VR 支援中…</button></div>
   <div id="keys">
-    <b>VR 手把</b>：任一搖桿轉向 · 右扳機曲速 · 左扳機煞車 · A／X 重新對準視線 · B／Y 切換自動導航<br>
-    <b>桌面預覽</b>：拖曳滑鼠環顧 · W/S/A/D 轉向 · 空白鍵曲速 · B 煞車 · R 對準 · P 自動導航
+    <b>VR 手把</b>：任一搖桿轉向 · 右扳機曲速 · 左扳機煞車 · A／X 重新對準視線 · B／Y 切換自動導航 · 按下搖桿切換座艙顯示<br>
+    <b>桌面預覽</b>：拖曳滑鼠環顧 · W/S/A/D 轉向 · 空白鍵曲速 · B 煞車 · R 對準 · P 自動導航 · H 切換座艙顯示
   </div>
 </div>
 
@@ -69,7 +74,7 @@ const universe = new THREE.Group(); rig.add(universe);   // 轉向時旋轉的�
 const $ = id => document.getElementById(id);
 const ui = {
   recline: $('recline'), reclineVal: $('reclineVal'), autoCal: $('autoCal'),
-  comfort: $('comfort'), autopilot: $('autopilot'), sound: $('sound'), music: $('music'), enter: $('enterVR')
+  comfort: $('comfort'), autopilot: $('autopilot'), sound: $('sound'), music: $('music'), view: $('view'), enter: $('enterVR')
 };
 
 // ---------- 共用 GLSL 雜訊 ----------
@@ -352,6 +357,20 @@ hud.mesh.position.set(0, -0.3, -0.53); hud.mesh.rotation.x = -0.52; cockpit.add(
 const radar = canvasPanel(256, 256, 0.16, 0.16);
 radar.mesh.position.set(-0.47, -0.395, -0.3); radar.mesh.rotation.set(-1.05, 0.25, 0.15); cockpit.add(radar.mesh);
 
+// 座艙顯示：0 純星空、1 只留艙框、2 完整（含儀表）。燈光留著，行星照明不受影響
+const VIEW_NAMES = ['純星空', '只留艙框', '完整座艙'];
+function applyView() {
+  const v = +ui.view.value;
+  cockpit.children.forEach(o => { if (!o.isLight) o.visible = v >= 1; });
+  hud.mesh.visible = radar.mesh.visible = v >= 2;
+}
+function cycleView() {
+  ui.view.value = String((+ui.view.value + 2) % 3);   // 2→1→0→2：越按越沉浸
+  applyView(); showToast('座艙顯示：' + VIEW_NAMES[+ui.view.value], 1.6);
+}
+ui.view.addEventListener('change', applyView);
+applyView();
+
 // 頭部跟隨的提示字（只在對準時短暫出現）
 const toast = canvasPanel(1024, 200, 0.62, 0.121);
 toast.mesh.position.set(0, -0.06, -1.0); toast.mesh.renderOrder = 10; toast.mesh.material.depthTest = false;
@@ -402,6 +421,7 @@ const keys = new Set();
 addEventListener('keydown', e => {
   keys.add(e.code);
   if (e.code === 'KeyR') recenterToGaze();
+  if (e.code === 'KeyH') cycleView();
   if (e.code === 'KeyP') { ui.autopilot.checked = !ui.autopilot.checked; showToast('自動導航 ' + (ui.autopilot.checked ? '開' : '關')); }
 });
 addEventListener('keyup', e => keys.delete(e.code));
@@ -432,7 +452,9 @@ function readInput() {
       const a = !!b[4]?.pressed, bb = !!b[5]?.pressed;
       if (a && !prevBtn[h + 'a']) recenterToGaze();
       if (bb && !prevBtn[h + 'b']) { ui.autopilot.checked = !ui.autopilot.checked; showToast('自動導航 ' + (ui.autopilot.checked ? '開' : '關')); }
-      prevBtn[h + 'a'] = a; prevBtn[h + 'b'] = bb;
+      const st = !!b[3]?.pressed;   // 按下搖桿
+      if (st && !prevBtn[h + 's']) cycleView();
+      prevBtn[h + 'a'] = a; prevBtn[h + 'b'] = bb; prevBtn[h + 's'] = st;
     }
   }
   if (keys.has('KeyA')) inp.yaw -= 1; if (keys.has('KeyD')) inp.yaw += 1;
@@ -687,7 +709,7 @@ renderer.setAnimationLoop(() => {
   if (!renderer.xr.isPresenting) camera.rotation.set(look.pitch, look.yaw, 0, 'YXZ');
 
   toast.mesh.visible = now < toastUntil;
-  if ((hudTimer -= dt) <= 0) { hudTimer = 0.1; drawHUD(); }
+  if ((hudTimer -= dt) <= 0 && hud.mesh.visible) { hudTimer = 0.1; drawHUD(); }
   if (audio?.engine) {
     const e = audio.engine, ct = audio.ctx.currentTime;
     e.lp.frequency.setTargetAtTime(110 + speed * 5, ct, 0.3);
