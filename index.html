@@ -36,6 +36,7 @@
   <label><input id="autoCal" type="checkbox" checked> 進入 VR 後 3 秒，以當下視線為正前方</label>
   <label><input id="comfort" type="checkbox" checked> 舒適模式（轉向較慢、曲速較低）</label>
   <label><input id="autopilot" type="checkbox"> 自動導航（緩慢漫遊；容易暈的人先別開）</label>
+  <label><input id="music" type="checkbox" checked> 背景音樂（程式即時合成，每次都不一樣）</label>
   <label><input id="sound" type="checkbox" checked> 引擎音效</label>
   <div class="row"><button id="enterVR" class="primary" disabled>檢查 VR 支援中…</button></div>
   <div id="keys">
@@ -68,7 +69,7 @@ const universe = new THREE.Group(); rig.add(universe);   // 轉向時旋轉的�
 const $ = id => document.getElementById(id);
 const ui = {
   recline: $('recline'), reclineVal: $('reclineVal'), autoCal: $('autoCal'),
-  comfort: $('comfort'), autopilot: $('autopilot'), sound: $('sound'), enter: $('enterVR')
+  comfort: $('comfort'), autopilot: $('autopilot'), sound: $('sound'), music: $('music'), enter: $('enterVR')
 };
 
 // ---------- 共用 GLSL 雜訊 ----------
@@ -442,19 +443,118 @@ function readInput() {
 }
 
 // ---------- 音效 ----------
-let audio = null;
+// 全部聲音都由 Web Audio 即時合成，沒有任何音檔
+let audio = null;   // { ctx, engine, music }
 function startAudio() {
-  if (audio || !ui.sound.checked) return;
-  const ctx = new AudioContext();
+  if (!audio) audio = { ctx: new AudioContext(), engine: null, music: null };
+  if (audio.ctx.state === 'suspended') audio.ctx.resume();
+  syncAudio();
+}
+function syncAudio() {
+  if (!audio) return;
+  if (ui.sound.checked && !audio.engine) audio.engine = makeEngine(audio.ctx);
+  if (!ui.sound.checked && audio.engine) { fadeStop(audio.engine.gain, audio.engine.src); audio.engine = null; }
+  if (ui.music.checked && !audio.music) audio.music = makeMusic(audio.ctx);
+  if (!ui.music.checked && audio.music) { fadeStop(audio.music.master); audio.music = null; }
+}
+function fadeStop(gainNode, src) {
+  const t = gainNode.context.currentTime;
+  gainNode.gain.cancelScheduledValues(t); gainNode.gain.setTargetAtTime(0, t, 0.6);
+  setTimeout(() => { gainNode.disconnect(); src?.stop(); }, 4000);
+}
+function makeEngine(ctx) {
   const buf = ctx.createBuffer(1, ctx.sampleRate * 4, ctx.sampleRate), d = buf.getChannelData(0);
   let last = 0; for (let i = 0; i < d.length; i++) { last = (last + 0.02 * (Math.random() * 2 - 1)) / 1.02; d[i] = last * 3.5; }
   const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
   const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 160;
   const gain = ctx.createGain(); gain.gain.value = 0;
   src.connect(lp).connect(gain).connect(ctx.destination); src.start();
-  audio = { ctx, lp, gain };
+  return { src, lp, gain };
 }
-ui.sound.addEventListener('change', () => { if (!ui.sound.checked && audio) { audio.ctx.close(); audio = null; } });
+
+// ---------- 生成式太空氛圍音樂 ----------
+// A 小調：低音持續音 + 緩慢更替的合成器和弦 + 稀疏的鐘聲，配長殘響
+const midiHz = m => 440 * Math.pow(2, (m - 69) / 12);
+const CHORDS = [
+  [45, 57, 60, 64, 67, 71],   // Am9
+  [41, 57, 60, 64, 67],       // Fmaj9
+  [43, 55, 59, 62, 67, 71],   // G6/9
+  [40, 55, 59, 62, 67],       // Em7
+  [38, 53, 57, 60, 64],       // Dm9
+  [48, 55, 59, 64, 67]        // Cmaj7
+];
+const BELLS = [57, 60, 62, 64, 67, 69, 72, 74, 76];   // A 小調五聲音階
+function makeMusic(ctx) {
+  const master = ctx.createGain(); master.gain.value = 0; master.connect(ctx.destination);
+  master.gain.setTargetAtTime(0.9, ctx.currentTime, 3);         // 約 8 秒淡入
+  const len = ctx.sampleRate * 6, ir = ctx.createBuffer(2, len, ctx.sampleRate);
+  for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c); for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3); }
+  const rev = ctx.createConvolver(); rev.buffer = ir;
+  const wet = ctx.createGain(); wet.gain.value = 0.8; rev.connect(wet).connect(master);
+  const dry = ctx.createGain(); dry.gain.value = 0.35; dry.connect(master);
+  const bus = ctx.createGain(); bus.connect(dry); bus.connect(rev);
+  const delay = ctx.createDelay(2); delay.delayTime.value = 0.84;
+  const fb = ctx.createGain(); fb.gain.value = 0.4; delay.connect(fb).connect(delay);
+  const dOut = ctx.createGain(); dOut.gain.value = 0.45; delay.connect(dOut).connect(rev);
+  // 低音持續音 A1 + E2，音量緩慢起伏
+  for (const [m, v] of [[33, 0.10], [40, 0.05]]) {
+    const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = midiHz(m);
+    const g = ctx.createGain(); g.gain.value = v;
+    const lfo = ctx.createOscillator(); lfo.frequency.value = 0.03 + Math.random() * 0.03;
+    const lg = ctx.createGain(); lg.gain.value = v * 0.5; lfo.connect(lg).connect(g.gain);
+    o.connect(g).connect(bus); o.start(); lfo.start();
+  }
+  return { ctx, master, bus, delay, nextChord: ctx.currentTime + 0.5, nextBell: ctx.currentTime + 7, chord: 0 };
+}
+function padChord(M, t, notes, dur) {
+  const ctx = M.ctx;
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(1, t + dur * 0.4); g.gain.linearRampToValueAtTime(0, t + dur);
+  const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.Q.value = 0.6;
+  lp.frequency.setValueAtTime(300, t); lp.frequency.linearRampToValueAtTime(700 + Math.random() * 700, t + dur * 0.5); lp.frequency.linearRampToValueAtTime(300, t + dur);
+  lp.connect(g).connect(M.bus);
+  const per = 0.05 / notes.length;
+  notes.forEach((m, i) => {
+    const pan = ctx.createStereoPanner(); pan.pan.value = i === 0 ? 0 : (Math.random() * 1.6 - 0.8);
+    const vg = ctx.createGain(); vg.gain.value = i === 0 ? per * 2.2 : per;
+    vg.connect(pan).connect(lp);
+    for (const det of i === 0 ? [0] : [-7, 7]) {
+      const o = ctx.createOscillator(); o.type = i === 0 ? 'triangle' : 'sawtooth';
+      o.frequency.value = midiHz(m); o.detune.value = det;
+      o.connect(vg); o.start(t); o.stop(t + dur + 0.1);
+    }
+  });
+}
+function bell(M, t, m, vel) {
+  const ctx = M.ctx, f = midiHz(m);
+  const g = ctx.createGain(); g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(0.045 * vel, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 5);
+  const pan = ctx.createStereoPanner(); pan.pan.value = Math.random() * 1.4 - 0.7;
+  g.connect(pan); pan.connect(M.bus); pan.connect(M.delay);
+  for (const [ratio, amp] of [[1, 1], [2.76, 0.25], [5.4, 0.08]]) {
+    const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = f * ratio;
+    const a = ctx.createGain(); a.gain.value = amp; o.connect(a).connect(g); o.start(t); o.stop(t + 5.1);
+  }
+}
+function musicTick(M) {
+  const now = M.ctx.currentTime, D = 18;          // 每個和弦約 18 秒，前後交疊
+  while (M.nextChord < now + 2) {
+    padChord(M, M.nextChord, CHORDS[M.chord], D * 1.7);
+    let n; do { n = Math.floor(Math.random() * CHORDS.length); } while (n === M.chord);
+    M.chord = n; M.nextChord += D;
+  }
+  while (M.nextBell < now + 2) {
+    const k = 1 + Math.floor(Math.random() * 3);           // 1～3 個音的小樂句
+    let idx = Math.floor(Math.random() * BELLS.length);
+    for (let i = 0; i < k; i++) {
+      bell(M, M.nextBell + i * (0.6 + Math.random() * 0.8), BELLS[idx], 0.6 + Math.random() * 0.4);
+      idx = THREE.MathUtils.clamp(idx + (Math.random() < 0.5 ? -1 : 1) * (1 + Math.floor(Math.random() * 2)), 0, BELLS.length - 1);
+    }
+    M.nextBell += 5 + Math.random() * 9;
+  }
+}
+ui.sound.addEventListener('change', () => { if (ui.sound.checked) startAudio(); else syncAudio(); });
+ui.music.addEventListener('change', () => { if (ui.music.checked) startAudio(); else syncAudio(); });
 renderer.domElement.addEventListener('pointerdown', startAudio, { once: true });
 
 // ---------- 儀表 ----------
@@ -503,7 +603,7 @@ async function setupVRButton() {
   b.disabled = false; b.textContent = '進入 VR';
   b.onclick = async () => {
     if (xrSession) { xrSession.end(); return; }
-    startAudio(); if (audio) audio.ctx.resume();
+    startAudio();
     const s = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor'] });
     renderer.xr.setFoveation(1);
     await renderer.xr.setSession(s);
@@ -588,10 +688,12 @@ renderer.setAnimationLoop(() => {
 
   toast.mesh.visible = now < toastUntil;
   if ((hudTimer -= dt) <= 0) { hudTimer = 0.1; drawHUD(); }
-  if (audio) {
-    audio.lp.frequency.setTargetAtTime(110 + speed * 5, audio.ctx.currentTime, 0.3);
-    audio.gain.gain.setTargetAtTime(0.10 + 0.16 * nearUniforms.uStreak.value, audio.ctx.currentTime, 0.3);
+  if (audio?.engine) {
+    const e = audio.engine, ct = audio.ctx.currentTime;
+    e.lp.frequency.setTargetAtTime(110 + speed * 5, ct, 0.3);
+    e.gain.gain.setTargetAtTime((audio.music ? 0.06 : 0.10) + 0.16 * nearUniforms.uStreak.value, ct, 0.3);
   }
+  if (audio?.music) musicTick(audio.music);
   renderer.render(scene, camera);
 });
 
