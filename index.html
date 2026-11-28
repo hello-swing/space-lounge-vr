@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>星際躺椅 · 太空船 VR</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:"Noto Sans TC","Microsoft JhengHei",system-ui,sans-serif;color:#dfeaf5}
+  canvas{display:block;touch-action:none}
+  #ui{position:fixed;left:16px;top:16px;width:340px;max-width:calc(100vw - 32px);background:rgba(6,14,26,.86);border:1px solid #2a4a66;border-radius:14px;padding:16px 18px;backdrop-filter:blur(6px);line-height:1.55;font-size:14px}
+  #ui h1{margin:0 0 4px;font-size:20px;letter-spacing:.04em}
+  #ui p{margin:6px 0;color:#a9bdd2}
+  #ui label{display:flex;align-items:center;gap:8px;margin:8px 0}
+  #ui input[type=range]{flex:1}
+  .row{display:flex;gap:8px;margin-top:12px}
+  button{font:inherit;border:0;border-radius:10px;padding:10px 14px;cursor:pointer;background:#1e3a55;color:#e6f2ff}
+  button.primary{background:#3fb6e8;color:#04121e;font-weight:700;flex:1}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  #keys{font-size:12.5px;color:#8fa6bd;margin-top:10px;border-top:1px solid #20374d;padding-top:8px}
+  #ui.min > :not(#toggle){display:none}
+  #toggle{position:absolute;right:10px;top:10px;padding:2px 9px;background:transparent;color:#8fa6bd;font-size:16px}
+  #ui.min{width:auto;padding:8px 40px 8px 12px}
+  #ui.min::before{content:"星際躺椅";font-size:13px;color:#a9bdd2}
+  #ui.min #toggle{display:block}
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="ui">
+  <button id="toggle" title="收合／展開">–</button>
+  <h1>星際躺椅</h1>
+  <p>躺在沙發上，太空船的「正前方」會對準你舒服的視線，不必低頭。</p>
+  <label>躺姿傾角 <input id="recline" type="range" min="0" max="70" step="1" value="30"><span id="reclineVal">30°</span></label>
+  <label><input id="autoCal" type="checkbox" checked> 進入 VR 後 3 秒，以當下視線為正前方</label>
+  <label><input id="comfort" type="checkbox" checked> 舒適模式（轉向較慢、曲速較低）</label>
+  <label><input id="autopilot" type="checkbox"> 自動導航（緩慢漫遊；容易暈的人先別開）</label>
+  <label><input id="sound" type="checkbox" checked> 引擎音效</label>
+  <div class="row"><button id="enterVR" class="primary" disabled>檢查 VR 支援中…</button></div>
+  <div id="keys">
+    <b>VR 手把</b>：任一搖桿轉向 · 右扳機曲速 · 左扳機煞車 · A／X 重新對準視線 · B／Y 切換自動導航<br>
+    <b>桌面預覽</b>：拖曳滑鼠環顧 · W/S/A/D 轉向 · 空白鍵曲速 · B 煞車 · R 對準 · P 自動導航
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- 基本場景 ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local');   // 坐姿／躺姿：原點就是頭的位置
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(72, innerWidth / innerHeight, 0.05, 4000);
+scene.add(camera);
+
+// rig：以頭為支點，整艘船（座艙＋宇宙）一起傾斜，讓「正前方」對準躺著時的視線
+const rig = new THREE.Group(); scene.add(rig);
+const cockpit = new THREE.Group(); rig.add(cockpit);
+const universe = new THREE.Group(); rig.add(universe);   // 轉向時旋轉的是宇宙
+
+const $ = id => document.getElementById(id);
+const ui = {
+  recline: $('recline'), reclineVal: $('reclineVal'), autoCal: $('autoCal'),
+  comfort: $('comfort'), autopilot: $('autopilot'), sound: $('sound'), enter: $('enterVR')
+};
+
+// ---------- 共用 GLSL 雜訊 ----------
+const NOISE = `
+float hash(vec3 p){p=fract(p*0.3183099+.1);p*=17.0;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
+float noise(vec3 x){vec3 i=floor(x);vec3 f=fract(x);f=f*f*(3.-2.*f);
+ return mix(mix(mix(hash(i),hash(i+vec3(1,0,0)),f.x),mix(hash(i+vec3(0,1,0)),hash(i+vec3(1,1,0)),f.x),f.y),
+            mix(mix(hash(i+vec3(0,0,1)),hash(i+vec3(1,0,1)),f.x),mix(hash(i+vec3(0,1,1)),hash(i+vec3(1,1,1)),f.x),f.y),f.z);}
+float fbm(vec3 p){float v=0.,a=.5;for(int i=0;i<6;i++){v+=a*noise(p);p=p*2.03+vec3(1.7,9.2,3.1);a*=.5;}return v;}
+`;
+
+// ---------- 星雲：只算一次，烘進 cubemap（Quest 上不必每格重算） ----------
+function bakeNebula() {
+  const rt = new THREE.WebGLCubeRenderTarget(1024, { generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
+  const cubeCam = new THREE.CubeCamera(1, 20, rt);
+  const s = new THREE.Scene();
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false,
+    vertexShader: `varying vec3 vDir; void main(){vDir=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+    fragmentShader: NOISE + `
+      varying vec3 vDir;
+      void main(){
+        vec3 d=normalize(vDir);
+        vec3 bandN=normalize(vec3(0.35,1.0,0.25));
+        float band=exp(-pow(dot(d,bandN)*3.0,2.));
+        float n1=fbm(d*2.4);
+        float n2=fbm(d*5.0+n1*1.6);
+        float dust=smoothstep(.48,.72,fbm(d*8.+3.));
+        vec3 col=vec3(0.004,0.005,0.014);
+        float neb=pow(n2,3.)*1.7;
+        col+=mix(vec3(0.38,0.10,0.55),vec3(0.04,0.32,0.62),n1)*neb*(0.30+band);
+        col+=vec3(0.85,0.32,0.18)*pow(fbm(d*3.+7.),4.)*0.9*band;
+        col+=vec3(0.95,0.88,0.78)*band*pow(n1,2.)*0.38*(1.-dust*0.85);
+        float s=hash(floor(d*700.)); col+=vec3(step(0.9982,s))*0.6;
+        gl_FragColor=vec4(col,1.);
+      }`
+  });
+  s.add(new THREE.Mesh(new THREE.SphereGeometry(5, 64, 32), mat));
+  cubeCam.update(renderer, s);
+  mat.dispose();
+  return rt.texture;
+}
+const nebTex = bakeNebula();
+
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(2000, 48, 24),
+  new THREE.ShaderMaterial({
+    uniforms: { map: { value: nebTex } }, side: THREE.BackSide, depthWrite: false,
+    vertexShader: `varying vec3 vDir; void main(){vDir=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+    fragmentShader: `uniform samplerCube map; varying vec3 vDir; void main(){gl_FragColor=textureCube(map,vDir);}`
+  })
+);
+sky.renderOrder = -10;
+universe.add(sky);
+
+// ---------- 星星 ----------
+function starColor(rng) {
+  const t = rng;  // 0 紅 → 1 藍白
+  return new THREE.Color().setHSL(t < 0.25 ? 0.07 : t < 0.55 ? 0.12 : 0.6, t < 0.55 ? 0.6 : 0.35, 0.75 + 0.2 * Math.random());
+}
+const pixScale = { value: innerHeight * Math.min(devicePixelRatio, 2) * 0.5 };
+
+// 遠方星殼（不隨移動，只隨轉向）
+{
+  const N = 7000, pos = new Float32Array(N * 3), col = new Float32Array(N * 3), size = new Float32Array(N);
+  const v = new THREE.Vector3();
+  for (let i = 0; i < N; i++) {
+    v.randomDirection().multiplyScalar(1800); v.toArray(pos, i * 3);
+    starColor(Math.random()).toArray(col, i * 3);
+    size[i] = Math.pow(Math.random(), 6) * 3.2 + 0.9;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('aColor', new THREE.BufferAttribute(col, 3));
+  g.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+  const m = new THREE.ShaderMaterial({
+    uniforms: { uTime: { value: 0 }, uScale: { value: 1 } },
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    vertexShader: `attribute vec3 aColor; attribute float aSize; uniform float uTime,uScale; varying vec3 vC;
+      void main(){ float tw=0.75+0.25*sin(uTime*1.7+position.x*0.13+position.y*0.07);
+        vC=aColor*tw; gl_PointSize=aSize*uScale; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+    fragmentShader: `varying vec3 vC; void main(){ float r=length(gl_PointCoord-.5); float a=smoothstep(.5,.0,r); gl_FragColor=vec4(vC*a,1.);}`
+  });
+  var farStars = new THREE.Points(g, m);
+  farStars.renderOrder = -9;
+  universe.add(farStars);
+}
+
+// 近處星塵（環繞循環，提供前進的視差感）＋ 曲速拖尾
+const L = 500, NS = 5000;
+const nearUniforms = {
+  uShip: { value: new THREE.Vector3() }, uL: { value: L }, uPix: pixScale,
+  uVel: { value: new THREE.Vector3() }, uStreak: { value: 0 }
+};
+{
+  const pos = new Float32Array(NS * 3), col = new Float32Array(NS * 3), size = new Float32Array(NS);
+  for (let i = 0; i < NS; i++) {
+    pos[i * 3] = (Math.random() - .5) * L; pos[i * 3 + 1] = (Math.random() - .5) * L; pos[i * 3 + 2] = (Math.random() - .5) * L;
+    starColor(Math.random()).toArray(col, i * 3);
+    size[i] = 0.5 + Math.random() * 1.5;
+  }
+  const wrap = `vec3 wrapPos(vec3 p){ return mod(p - uShip + uL*.5, uL) - uL*.5; }`;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('aColor', new THREE.BufferAttribute(col, 3));
+  g.setAttribute('aSize', new THREE.BufferAttribute(size, 1));
+  const pts = new THREE.Points(g, new THREE.ShaderMaterial({
+    uniforms: nearUniforms, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    vertexShader: `uniform vec3 uShip; uniform float uL,uPix; attribute vec3 aColor; attribute float aSize; varying vec3 vC; varying float vA;
+      ${wrap}
+      void main(){ vec3 p=wrapPos(position); float d=length(p);
+        vA=smoothstep(uL*.5,uL*.32,d)*smoothstep(.6,4.,d);
+        vec4 mv=modelViewMatrix*vec4(p,1.);
+        gl_PointSize=clamp(aSize*uPix*0.012/max(-mv.z,0.01),1.0,9.0);
+        vC=aColor; gl_Position=projectionMatrix*mv; }`,
+    fragmentShader: `varying vec3 vC; varying float vA; void main(){ float r=length(gl_PointCoord-.5); float a=smoothstep(.5,.0,r); gl_FragColor=vec4(vC*a*vA,1.);}`
+  }));
+  pts.frustumCulled = false;
+  universe.add(pts);
+
+  // 拖尾：每顆星兩個頂點，尾端沿速度方向往後拉
+  const lpos = new Float32Array(NS * 6), ltail = new Float32Array(NS * 2), lcol = new Float32Array(NS * 6);
+  for (let i = 0; i < NS; i++) {
+    for (let k = 0; k < 2; k++) {
+      lpos.set(pos.subarray(i * 3, i * 3 + 3), (i * 2 + k) * 3);
+      lcol.set(col.subarray(i * 3, i * 3 + 3), (i * 2 + k) * 3);
+      ltail[i * 2 + k] = k;
+    }
+  }
+  const lg = new THREE.BufferGeometry();
+  lg.setAttribute('position', new THREE.BufferAttribute(lpos, 3));
+  lg.setAttribute('aColor', new THREE.BufferAttribute(lcol, 3));
+  lg.setAttribute('aTail', new THREE.BufferAttribute(ltail, 1));
+  const lines = new THREE.LineSegments(lg, new THREE.ShaderMaterial({
+    uniforms: nearUniforms, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    vertexShader: `uniform vec3 uShip,uVel; uniform float uL,uStreak; attribute vec3 aColor; attribute float aTail; varying vec3 vC; varying float vA;
+      ${wrap}
+      void main(){ vec3 p=wrapPos(position); float d=length(p);
+        vA=smoothstep(uL*.5,uL*.3,d)*smoothstep(1.,6.,d)*uStreak*(1.-aTail);
+        p+=uVel*0.06*aTail;
+        vC=aColor; gl_Position=projectionMatrix*modelViewMatrix*vec4(p,1.); }`,
+    fragmentShader: `varying vec3 vC; varying float vA; void main(){ gl_FragColor=vec4(vC*vA,1.);}`
+  }));
+  lines.frustumCulled = false;
+  universe.add(lines);
+}
+
+// ---------- 恆星與行星 ----------
+const sunDirU = new THREE.Vector3(0.85, 0.25, 0.15).normalize();   // 宇宙座標中的太陽方向
+const sunWorld = new THREE.Vector3();
+{
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d'), gr = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  gr.addColorStop(0, 'rgba(255,255,245,1)'); gr.addColorStop(0.08, 'rgba(255,240,200,1)');
+  gr.addColorStop(0.25, 'rgba(255,190,110,.35)'); gr.addColorStop(1, 'rgba(255,140,60,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+  const sun = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
+  sun.position.copy(sunDirU).multiplyScalar(1700); sun.scale.setScalar(380); sun.renderOrder = -8;
+  universe.add(sun);
+}
+
+const bodiesRoot = new THREE.Group(); universe.add(bodiesRoot);
+const planetUniformsAll = [];
+const planetVS = `varying vec3 vObj; varying vec3 vN; varying vec3 vW;
+  void main(){ vObj=position; vN=normalize(mat3(modelMatrix)*normal); vec4 w=modelMatrix*vec4(position,1.); vW=w.xyz; gl_Position=projectionMatrix*viewMatrix*w; }`;
+
+function makePlanet({ R, a, b, c, atm, bands = 18, rocky = 0, seed = 1, ring = false }) {
+  const grp = new THREE.Group();
+  const U = {
+    uSun: { value: new THREE.Vector3(1, 0, 0) }, uA: { value: new THREE.Color(a) }, uB: { value: new THREE.Color(b) },
+    uC: { value: new THREE.Color(c) }, uAtm: { value: new THREE.Color(atm) }, uBands: { value: bands },
+    uRocky: { value: rocky }, uSeed: { value: seed }, uTime: { value: 0 }
+  };
+  planetUniformsAll.push(U);
+  const body = new THREE.Mesh(new THREE.SphereGeometry(R, 96, 64), new THREE.ShaderMaterial({
+    uniforms: U, vertexShader: planetVS,
+    fragmentShader: NOISE + `uniform vec3 uSun,uA,uB,uC,uAtm; uniform float uBands,uRocky,uSeed,uTime;
+      varying vec3 vObj; varying vec3 vN; varying vec3 vW;
+      void main(){
+        vec3 p=normalize(vObj); vec3 n=normalize(vN); vec3 v=normalize(cameraPosition-vW);
+        float w=fbm(p*3.+uSeed);
+        float lat=p.y+w*0.14;
+        float bnd=sin(lat*uBands+fbm(p*7.+uSeed*2.)*2.2)*.5+.5;
+        vec3 gas=mix(uA,uB,bnd); gas=mix(gas,uC,smoothstep(.58,.8,fbm(p*4.5+vec3(uTime*.004,0.,0.)+uSeed)));
+        float h=fbm(p*3.5+uSeed);
+        vec3 rock=mix(uA,uB,smoothstep(.47,.53,h)); rock=mix(rock,uC,smoothstep(.62,.7,h));
+        rock=mix(rock,vec3(.93,.95,1.),smoothstep(.78,.9,abs(p.y)));
+        float cloud=smoothstep(.55,.75,fbm(p*6.+vec3(uTime*.01,0.,0.)+9.))*uRocky;
+        vec3 base=mix(gas,rock,uRocky); base=mix(base,vec3(1.),cloud*.8);
+        float d=dot(n,uSun);
+        float rim=pow(1.-max(dot(n,v),0.),3.);
+        vec3 col=base*(max(d,0.)*1.15+0.012)+uAtm*rim*smoothstep(-.25,.4,d)*1.1;
+        gl_FragColor=vec4(col,1.);
+      }`
+  }));
+  grp.add(body);
+  // 大氣光暈
+  const halo = new THREE.Mesh(new THREE.SphereGeometry(R * 1.07, 64, 48), new THREE.ShaderMaterial({
+    uniforms: U, side: THREE.BackSide, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    vertexShader: planetVS,
+    fragmentShader: `uniform vec3 uSun,uAtm; varying vec3 vN; varying vec3 vW;
+      void main(){ vec3 n=normalize(vN); vec3 v=normalize(cameraPosition-vW);
+        float i=pow(clamp(-dot(n,v)/0.36,0.,1.),2.2);
+        float lit=smoothstep(-.35,.5,dot(n,uSun));
+        gl_FragColor=vec4(uAtm*i*lit*1.3,1.); }`
+  }));
+  grp.add(halo);
+  if (ring) {
+    const rg = new THREE.RingGeometry(R * 1.35, R * 2.35, 160, 1); rg.rotateX(-Math.PI / 2);
+    const ringMesh = new THREE.Mesh(rg, new THREE.ShaderMaterial({
+      uniforms: { ...U, uR0: { value: R * 1.35 }, uR1: { value: R * 2.35 } },
+      side: THREE.DoubleSide, transparent: true, depthWrite: false,
+      vertexShader: planetVS,
+      fragmentShader: NOISE + `uniform vec3 uSun,uA,uC; uniform float uR0,uR1,uSeed;
+        varying vec3 vObj; varying vec3 vN;
+        void main(){ float r=(length(vObj.xz)-uR0)/(uR1-uR0);
+          float b=fbm(vec3(r*40.,uSeed,0.))*.8+fbm(vec3(r*160.,1.,uSeed))*.4;
+          float a=smoothstep(0.,.05,r)*smoothstep(1.,.9,r)*smoothstep(.35,.75,b);
+          a*=1.-smoothstep(.55,.6,r)*smoothstep(.65,.6,r)*.9;
+          float lit=.35+.65*abs(dot(normalize(vN),uSun));
+          gl_FragColor=vec4(mix(uA,uC,r)*lit,a*.85); }`
+    }));
+    grp.add(ringMesh);
+  }
+  grp.userData = { R, body };
+  return grp;
+}
+
+const bodies = [
+  Object.assign(makePlanet({ R: 130, a: 0xc9a27a, b: 0x7a4a2e, c: 0xf0dcc0, atm: 0xffb27a, bands: 22, seed: 3.1, ring: true }),
+    { base: new THREE.Vector3(-260, 140, -720) }),
+  Object.assign(makePlanet({ R: 42, a: 0x123a7a, b: 0x2f6b3a, c: 0xb59a6a, atm: 0x6fb6ff, rocky: 1, seed: 7.7 }),
+    { base: new THREE.Vector3(330, -50, -430) }),
+  Object.assign(makePlanet({ R: 11, a: 0x6d6a66, b: 0x9a958e, c: 0xcfcac2, atm: 0x222222, rocky: 1, seed: 12.3 }),
+    { base: new THREE.Vector3(215, 35, -400) })
+];
+bodies[0].rotation.set(0.25, 0, 0.42);
+for (const b of bodies) { b.position.copy(b.base); bodiesRoot.add(b); }
+
+// ---------- 座艙 ----------
+const metal = new THREE.MeshStandardMaterial({ color: 0x3a4450, metalness: 0.75, roughness: 0.35, envMap: nebTex, envMapIntensity: 1.2 });
+const dark = new THREE.MeshStandardMaterial({ color: 0x151b22, metalness: 0.4, roughness: 0.6, envMap: nebTex, envMapIntensity: 0.6 });
+const glow = new THREE.MeshBasicMaterial({ color: 0x45d4ff });
+{
+  const sillG = new THREE.TorusGeometry(0.85, 0.028, 10, 80, Math.PI * 1.3);
+  sillG.rotateZ(THREE.MathUtils.degToRad(153)); sillG.rotateX(Math.PI / 2);
+  const sill = new THREE.Mesh(sillG, metal); sill.position.y = -0.4; cockpit.add(sill);
+  const stripG = new THREE.TorusGeometry(0.82, 0.005, 6, 80, Math.PI * 1.3);
+  stripG.rotateZ(THREE.MathUtils.degToRad(153)); stripG.rotateX(Math.PI / 2);
+  const strip = new THREE.Mesh(stripG, glow); strip.position.y = -0.38; cockpit.add(strip);
+
+  const arch = new THREE.Mesh(new THREE.TorusGeometry(1.0, 0.022, 8, 64, Math.PI), metal);
+  arch.position.set(0, -0.4, -0.88); cockpit.add(arch);
+  // 兩根側邊斜撐
+  for (const s of [-1, 1]) {
+    const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 1.25, 8), metal);
+    strut.position.set(s * 0.82, 0.05, -0.35); strut.rotation.set(0.95, 0, s * 0.35); cockpit.add(strut);
+  }
+  const dash = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.045, 0.34), dark);
+  dash.position.set(0, -0.37, -0.56); dash.rotation.x = 0.5; cockpit.add(dash);
+  for (const s of [-1, 1]) {
+    const con = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.1, 0.55), dark);
+    con.position.set(s * 0.52, -0.46, -0.22); cockpit.add(con);
+    const led = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.004, 0.01), glow);
+    led.position.set(s * 0.52, -0.408, -0.02); cockpit.add(led);
+  }
+}
+cockpit.add(new THREE.AmbientLight(0x6a7f99, 0.5));
+const dashLight = new THREE.PointLight(0x45d4ff, 0.12, 2); dashLight.position.set(0, -0.2, -0.45); cockpit.add(dashLight);
+const sunLight = new THREE.DirectionalLight(0xfff0dd, 2.2); scene.add(sunLight);
+
+function canvasPanel(w, h, pw, ph) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(pw, ph), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false }));
+  return { c, g: c.getContext('2d'), tex, mesh };
+}
+const hud = canvasPanel(1024, 384, 0.5, 0.1875);
+hud.mesh.position.set(0, -0.3, -0.53); hud.mesh.rotation.x = -0.52; cockpit.add(hud.mesh);
+const radar = canvasPanel(256, 256, 0.16, 0.16);
+radar.mesh.position.set(-0.47, -0.395, -0.3); radar.mesh.rotation.set(-1.05, 0.25, 0.15); cockpit.add(radar.mesh);
+
+// 頭部跟隨的提示字（只在對準時短暫出現）
+const toast = canvasPanel(1024, 200, 0.62, 0.121);
+toast.mesh.position.set(0, -0.06, -1.0); toast.mesh.renderOrder = 10; toast.mesh.material.depthTest = false;
+camera.add(toast.mesh);
+let toastUntil = 0;
+function showToast(text, secs = 2.2) {
+  const { g, c } = toast; g.clearRect(0, 0, c.width, c.height);
+  g.fillStyle = 'rgba(4,16,28,.82)'; g.beginPath(); g.roundRect(8, 8, c.width - 16, c.height - 16, 40); g.fill();
+  g.strokeStyle = '#45d4ff'; g.lineWidth = 4; g.stroke();
+  g.fillStyle = '#e6f6ff'; g.font = '600 64px "Noto Sans TC","Microsoft JhengHei",sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, c.width / 2, c.height / 2 + 4);
+  toast.tex.needsUpdate = true; toastUntil = performance.now() + secs * 1000;
+}
+
+// ---------- 狀態 ----------
+const shipQ = new THREE.Quaternion();
+const shipPos = new THREE.Vector3();      // 已對 L 取模，避免浮點精度問題
+const travel = new THREE.Vector3();       // 給行星用的累積位移
+const vel = new THREE.Vector3();
+let speed = 4, mode = '巡航';
+let calibrated = false, calibrateAt = 0;
+const deg = THREE.MathUtils.degToRad;
+
+function applyRecline() {
+  const d = +ui.recline.value; ui.reclineVal.textContent = d + '°';
+  if (!calibrated) rig.rotation.set(deg(d), 0, 0, 'YXZ');
+}
+ui.recline.addEventListener('input', applyRecline);
+applyRecline();
+
+// 以「當下的視線」當太空船正前方
+function recenterToGaze() {
+  if (renderer.xr.isPresenting) {
+    const e = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
+    const pitch = THREE.MathUtils.clamp(e.x, deg(-20), deg(75));
+    rig.position.copy(camera.position);
+    rig.rotation.set(pitch, e.y, 0, 'YXZ');
+    calibrated = true;
+    ui.recline.value = Math.round(THREE.MathUtils.radToDeg(pitch)); ui.reclineVal.textContent = ui.recline.value + '°';
+    showToast(`已對準視線（仰角 ${ui.recline.value}°）`);
+  } else {
+    look.pitch = rig.rotation.x; look.yaw = 0; showToast('視角已重設');
+  }
+}
+
+// ---------- 輸入 ----------
+const keys = new Set();
+addEventListener('keydown', e => {
+  keys.add(e.code);
+  if (e.code === 'KeyR') recenterToGaze();
+  if (e.code === 'KeyP') { ui.autopilot.checked = !ui.autopilot.checked; showToast('自動導航 ' + (ui.autopilot.checked ? '開' : '關')); }
+});
+addEventListener('keyup', e => keys.delete(e.code));
+addEventListener('blur', () => keys.clear());
+
+const look = { yaw: 0, pitch: rig.rotation.x, drag: null };
+renderer.domElement.addEventListener('pointerdown', e => { look.drag = { x: e.clientX, y: e.clientY }; renderer.domElement.setPointerCapture(e.pointerId); });
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!look.drag) return;
+  look.yaw -= (e.clientX - look.drag.x) * 0.004; look.pitch -= (e.clientY - look.drag.y) * 0.004;
+  look.pitch = THREE.MathUtils.clamp(look.pitch, -1.45, 1.45); look.drag = { x: e.clientX, y: e.clientY };
+});
+renderer.domElement.addEventListener('pointerup', () => look.drag = null);
+
+const prevBtn = {};
+function readInput() {
+  const inp = { yaw: 0, pitch: 0, throttle: 0, brake: 0 };
+  const dz = v => Math.abs(v) < 0.15 ? 0 : (v - Math.sign(v) * 0.15) / 0.85;
+  const session = renderer.xr.getSession();
+  if (session) {
+    for (const src of session.inputSources) {
+      const gp = src.gamepad; if (!gp) continue;
+      const ax = gp.axes, b = gp.buttons;
+      inp.yaw += dz(ax[2] ?? 0); inp.pitch += -dz(ax[3] ?? 0);
+      const trig = b[0]?.value ?? 0;
+      if (src.handedness === 'left') inp.brake = Math.max(inp.brake, trig); else inp.throttle = Math.max(inp.throttle, trig);
+      const h = src.handedness;
+      const a = !!b[4]?.pressed, bb = !!b[5]?.pressed;
+      if (a && !prevBtn[h + 'a']) recenterToGaze();
+      if (bb && !prevBtn[h + 'b']) { ui.autopilot.checked = !ui.autopilot.checked; showToast('自動導航 ' + (ui.autopilot.checked ? '開' : '關')); }
+      prevBtn[h + 'a'] = a; prevBtn[h + 'b'] = bb;
+    }
+  }
+  if (keys.has('KeyA')) inp.yaw -= 1; if (keys.has('KeyD')) inp.yaw += 1;
+  if (keys.has('KeyW')) inp.pitch += 1; if (keys.has('KeyS')) inp.pitch -= 1;
+  if (keys.has('Space')) inp.throttle = 1; if (keys.has('KeyB')) inp.brake = 1;
+  inp.yaw = THREE.MathUtils.clamp(inp.yaw, -1, 1); inp.pitch = THREE.MathUtils.clamp(inp.pitch, -1, 1);
+  return inp;
+}
+
+// ---------- 音效 ----------
+let audio = null;
+function startAudio() {
+  if (audio || !ui.sound.checked) return;
+  const ctx = new AudioContext();
+  const buf = ctx.createBuffer(1, ctx.sampleRate * 4, ctx.sampleRate), d = buf.getChannelData(0);
+  let last = 0; for (let i = 0; i < d.length; i++) { last = (last + 0.02 * (Math.random() * 2 - 1)) / 1.02; d[i] = last * 3.5; }
+  const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true;
+  const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 160;
+  const gain = ctx.createGain(); gain.gain.value = 0;
+  src.connect(lp).connect(gain).connect(ctx.destination); src.start();
+  audio = { ctx, lp, gain };
+}
+ui.sound.addEventListener('change', () => { if (!ui.sound.checked && audio) { audio.ctx.close(); audio = null; } });
+renderer.domElement.addEventListener('pointerdown', startAudio, { once: true });
+
+// ---------- 儀表 ----------
+const tmpV = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), invShip = new THREE.Quaternion();
+function drawHUD() {
+  const { g, c } = hud; g.clearRect(0, 0, c.width, c.height);
+  g.fillStyle = 'rgba(3,18,30,.82)'; g.beginPath(); g.roundRect(6, 6, c.width - 12, c.height - 12, 34); g.fill();
+  g.strokeStyle = 'rgba(69,212,255,.8)'; g.lineWidth = 4; g.stroke();
+  const F = '"Noto Sans TC","Microsoft JhengHei",sans-serif';
+  g.fillStyle = '#7fe3ff'; g.font = `500 40px ${F}`; g.fillText('速度', 50, 80);
+  g.fillStyle = '#ffffff'; g.font = `700 120px ${F}`; g.fillText((speed / 40).toFixed(2), 50, 205);
+  g.fillStyle = '#9fd8ee'; g.font = `500 52px ${F}`; g.fillText('c', 50 + g.measureText((speed / 40).toFixed(2)).width * 2.35, 205);
+  g.font = `600 46px ${F}`; g.fillStyle = mode === '曲速' ? '#ffcf5a' : mode === '煞車' ? '#ff8a7a' : '#8ff0c0';
+  g.fillText(mode, 560, 95);
+  g.fillStyle = '#cfe6f5'; g.font = `400 36px ${F}`;
+  g.fillText('自動導航　' + (ui.autopilot.checked ? '開' : '關'), 560, 155);
+  g.fillText('躺姿仰角　' + ui.recline.value + '°', 560, 205);
+  g.fillStyle = '#7f9bb3'; g.font = `400 28px ${F}`;
+  g.fillText('搖桿轉向 · 右扳機曲速 · 左扳機煞車 · A／X 對準視線', 50, 320);
+  hud.tex.needsUpdate = true;
+
+  // 雷達：俯視，船頭朝上
+  const r = radar.g, W = 256; r.clearRect(0, 0, W, W);
+  r.fillStyle = 'rgba(3,18,30,.85)'; r.beginPath(); r.arc(128, 128, 122, 0, 7); r.fill();
+  r.strokeStyle = 'rgba(69,212,255,.55)'; r.lineWidth = 2;
+  for (const rr of [40, 80, 120]) { r.beginPath(); r.arc(128, 128, rr, 0, 7); r.stroke(); }
+  r.beginPath(); r.moveTo(128, 8); r.lineTo(128, 248); r.moveTo(8, 128); r.lineTo(248, 128); r.stroke();
+  invShip.copy(shipQ).invert();
+  bodies.forEach((b, i) => {
+    tmpV.copy(b.position).add(bodiesRoot.position).applyQuaternion(invShip);
+    const d = tmpV.length(), k = Math.min(1, d / 1000) * 115 / Math.max(Math.hypot(tmpV.x, tmpV.z), 1e-3);
+    r.fillStyle = ['#ffb27a', '#6fb6ff', '#cfcac2'][i];
+    r.beginPath(); r.arc(128 + tmpV.x * k, 128 + tmpV.z * k, i === 2 ? 4 : 7, 0, 7); r.fill();
+  });
+  r.fillStyle = '#ffffff'; r.beginPath(); r.moveTo(128, 116); r.lineTo(120, 136); r.lineTo(136, 136); r.fill();
+  radar.tex.needsUpdate = true;
+}
+
+// ---------- VR 進入 ----------
+let xrSession = null;
+async function setupVRButton() {
+  const b = ui.enter;
+  if (!navigator.xr) { b.textContent = '此瀏覽器不支援 WebXR（可用滑鼠預覽）'; return; }
+  const ok = await navigator.xr.isSessionSupported('immersive-vr').catch(() => false);
+  if (!ok) { b.textContent = '未偵測到 VR 頭盔（可用滑鼠預覽）'; return; }
+  b.disabled = false; b.textContent = '進入 VR';
+  b.onclick = async () => {
+    if (xrSession) { xrSession.end(); return; }
+    startAudio(); if (audio) audio.ctx.resume();
+    const s = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor'] });
+    renderer.xr.setFoveation(1);
+    await renderer.xr.setSession(s);
+    xrSession = s; b.textContent = '離開 VR';
+    pixScale.value = 1700 * 0.5;
+    calibrated = false; applyRecline(); rig.position.set(0, 0, 0);
+    if (ui.autoCal.checked) { calibrateAt = performance.now() + 3000; showToast('請放鬆，看向舒服的方向…', 2.8); }
+    s.addEventListener('end', () => {
+      xrSession = null; b.textContent = '進入 VR'; calibrated = false; calibrateAt = 0;
+      rig.position.set(0, 0, 0); applyRecline();
+      camera.position.set(0, 0, 0); look.pitch = rig.rotation.x; look.yaw = 0;
+      pixScale.value = innerHeight * Math.min(devicePixelRatio, 2) * 0.5;
+    });
+  };
+}
+setupVRButton();
+
+$('toggle').onclick = () => { const m = $('ui').classList.toggle('min'); $('toggle').textContent = m ? '+' : '–'; };
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight);
+  if (!renderer.xr.isPresenting) pixScale.value = innerHeight * Math.min(devicePixelRatio, 2) * 0.5;
+});
+
+// ---------- 主迴圈 ----------
+const clock = new THREE.Clock();
+const eTmp = new THREE.Euler(), fwd = new THREE.Vector3();
+let hudTimer = 0;
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05), t = clock.elapsedTime, now = performance.now();
+  const inp = readInput();
+  const comfort = ui.comfort.checked;
+
+  if (calibrateAt && now > calibrateAt) { calibrateAt = 0; recenterToGaze(); }
+  else if (calibrateAt) {
+    const left = Math.ceil((calibrateAt - now) / 1000);
+    if (left !== readInput.last) { readInput.last = left; showToast(`對準視線倒數 ${left}…`, 1.2); }
+  }
+
+  // 轉向（旋轉的是宇宙，座艙不動 → 有固定參考物，比較不暈）
+  let yaw = inp.yaw, pitch = inp.pitch;
+  if (ui.autopilot.checked) { yaw += Math.sin(t * 0.05) * 0.12; pitch += Math.sin(t * 0.037 + 1) * 0.08; }
+  const rate = comfort ? 0.22 : 0.45;
+  tmpQ.setFromEuler(eTmp.set(pitch * rate * dt, -yaw * rate * dt, 0, 'YXZ'));
+  shipQ.multiply(tmpQ).normalize();
+  universe.quaternion.copy(shipQ).invert();
+
+  // 速度
+  const cruise = 4, warp = comfort ? 90 : 170;
+  let target = cruise + (warp - cruise) * inp.throttle * inp.throttle;
+  if (inp.brake > 0.1) target = cruise * (1 - inp.brake);
+  speed += (target - speed) * (1 - Math.exp(-dt * (target > speed ? 0.9 : 1.6)));
+  mode = inp.brake > 0.1 ? '煞車' : speed > 25 ? '曲速' : '巡航';
+  fwd.set(0, 0, -1).applyQuaternion(shipQ);
+  vel.copy(fwd).multiplyScalar(speed);
+  shipPos.addScaledVector(vel, dt);
+  shipPos.set(((shipPos.x % L) + L) % L, ((shipPos.y % L) + L) % L, ((shipPos.z % L) + L) % L);
+  travel.addScaledVector(vel, dt);
+  nearUniforms.uShip.value.copy(shipPos);
+  nearUniforms.uVel.value.copy(vel);
+  nearUniforms.uStreak.value = THREE.MathUtils.smoothstep(speed, 18, 110);
+
+  // 行星：很遠，只有微弱視差；靠太近就換到前方遠處
+  bodiesRoot.position.copy(travel).multiplyScalar(-0.03);
+  for (const b of bodies) {
+    tmpV.copy(b.base).add(bodiesRoot.position);
+    if (tmpV.length() < b.userData.R * 2.6 || tmpV.length() > 1500) {
+      const side = new THREE.Vector3().randomDirection().multiplyScalar(350);
+      tmpV.copy(fwd).multiplyScalar(950).add(side);
+      b.base.copy(tmpV).sub(bodiesRoot.position);
+    }
+    b.position.copy(b.base);
+    b.userData.body.rotation.y += dt * 0.008;
+  }
+  universe.getWorldQuaternion(tmpQ);
+  sunWorld.copy(sunDirU).applyQuaternion(tmpQ);
+  for (const U of planetUniformsAll) { U.uSun.value.copy(sunWorld); U.uTime.value = t; }
+  sunLight.position.copy(sunWorld).multiplyScalar(10);
+  farStarsUpdate(t);
+
+  // 桌面視角
+  if (!renderer.xr.isPresenting) camera.rotation.set(look.pitch, look.yaw, 0, 'YXZ');
+
+  toast.mesh.visible = now < toastUntil;
+  if ((hudTimer -= dt) <= 0) { hudTimer = 0.1; drawHUD(); }
+  if (audio) {
+    audio.lp.frequency.setTargetAtTime(110 + speed * 5, audio.ctx.currentTime, 0.3);
+    audio.gain.gain.setTargetAtTime(0.10 + 0.16 * nearUniforms.uStreak.value, audio.ctx.currentTime, 0.3);
+  }
+  renderer.render(scene, camera);
+});
+
+function farStarsUpdate(t) {
+  farStars.material.uniforms.uTime.value = t;
+  farStars.material.uniforms.uScale.value = renderer.xr.isPresenting ? 1.4 : Math.min(devicePixelRatio, 2);
+}
+</script>
+</body>
+</html>
